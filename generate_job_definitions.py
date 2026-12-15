@@ -31,8 +31,6 @@ DEFAULT_DAF_BRANCH = "main"
 DEFAULT_POST_SCRIPT = ""
 
 GIT_REPOS_KEY = "git_repos"
-GIT_MIRROR_DIR_KEY = "git_mirror_dir"
-DEFAULT_GIT_MIRROR_DIR = "/var/cache/git"
 
 REQUIRED_JOB_FIELDS = ("name", "report_email")
 UT_KNOWN_JOB_FIELDS = (
@@ -146,9 +144,9 @@ def load_git_repos(templates_yaml_path):
     """Return the upstream git repositories declared at the top level.
 
     The ``git_repos:`` section of job_templates.yaml lists the
-    repositories that the pre-SCM build step mirrors under /var/cache/git
-    (the jobs themselves then check out from those local mirrors). Each
-    entry may have:
+    repositories that the pre-SCM build step mirrors under the node's
+    DAF_GIT_MIRROR_DIR (the jobs themselves then check out from those
+    local mirrors). Each entry may have:
       - url            (required) upstream repository url
       - name           mirror name (default: url basename minus .git)
       - credentials_id ssh credential id needed to reach the upstream
@@ -188,25 +186,6 @@ def load_git_repos(templates_yaml_path):
         repos.append((name, url,
                       str(entry.get("credentials_id") or "").strip()))
     return repos
-
-
-def load_git_mirror_dir(templates_yaml_path):
-    """Return the directory that holds the bare repository mirrors.
-
-    The ``git_mirror_dir:`` top level of job_templates.yaml names the
-    directory used by both the pre-SCM mirror step and the scm: checkout
-    url (injected as {git_mirror_dir} into the job template), so the two
-    always point at the same place. It must be writable by the user the
-    build runs as. Defaults to /var/cache/git.
-    """
-    with open(templates_yaml_path) as fp:
-        try:
-            data = yaml.safe_load(fp) or {}
-        except yaml.YAMLError as err:
-            die(f"cannot parse {templates_yaml_path}: {err}")
-    mirror_dir = str(data.get(GIT_MIRROR_DIR_KEY) or
-                     DEFAULT_GIT_MIRROR_DIR).strip().rstrip("/")
-    return mirror_dir or "/"
 
 
 def apply_git_repos(job_definition, repos):
@@ -322,7 +301,6 @@ def generate_definitions(jobs_yaml_path, templates_yaml_path, output_yaml_path):
     repos = load_git_repos(templates_yaml_path)
     if not repos:
         die(f"{templates_yaml_path}: no {GIT_REPOS_KEY} defined")
-    mirror_dir = load_git_mirror_dir(templates_yaml_path)
     for job in jobs:
         fields = normalize_job_fields(job)
         name = fields["name"]
@@ -332,8 +310,6 @@ def generate_definitions(jobs_yaml_path, templates_yaml_path, output_yaml_path):
         fields["git_mirrors"] = " ".join(f"{repo}={url}"
                                          for repo, url, _ in repos)
         fields["daf_mirror_name"] = repos[0][0]
-        fields["git_mirror_dir"] = mirror_dir
-        fields["daf_venv_dir"] = f"{mirror_dir}/{repos[0][0]}.git/.env"
         job_definition = substitute(copy.deepcopy(template), fields)
         apply_git_repos(job_definition, repos)
         definitions.append({"job": job_definition})
