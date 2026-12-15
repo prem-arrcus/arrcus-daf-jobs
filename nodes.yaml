@@ -20,6 +20,25 @@
 #         jvm_options     - JVM options for the agent (optional)
 #       type: jnlp
 #         (no additional fields; the agent connects back to Jenkins)
+#   env            - environment variables exported to every build that
+#                    runs on this node (optional; NAME: value mapping).
+#                    They are plain environment variables, not build
+#                    parameters, and Jenkins' environment is
+#                    case-insensitive while build parameters are applied
+#                    last, so never use a name that matches a parameter
+#                    (use e.g. DAF_YANG_DIR, not yang_dir). A build
+#                    parameter of the same name would always win, even
+#                    when empty. Values are not expanded by Jenkins.
+#
+#                    Two variables are read by the generated jobs:
+#                      DAF_GIT_MIRROR_DIR (required on every node that
+#                        runs a DAF job) - directory that holds the git
+#                        mirrors and the shared virtual env; used by the
+#                        pre-SCM step and by the scm: checkout url, so
+#                        it must be set before the jobs can run
+#                      DAF_YANG_DIR (optional) - default for the
+#                        --yang-dir pytest argument when the yang_dir
+#                        build parameter is empty
 #
 # Example (uncomment and edit):
 #
@@ -34,6 +53,9 @@
 #       host: 10.0.0.10
 #       port: 22
 #       credentials_id: daf-node-ssh-key
+#     env:
+#       DAF_GIT_MIRROR_DIR: /home/daf/jenkins/git
+#       DAF_YANG_DIR: /space/yang
 #
 #   - name: intake-node-01
 #     description: JNLP intake node
@@ -52,4 +74,13 @@ nodes:
       type: ssh
       host: 10.27.107.3
       credentials_id: daf-perf01-ssh-key
+    # Node-specific settings for every build on this node.
+    #   DAF_GIT_MIRROR_DIR - mirror root for the pre-SCM step, the scm:
+    #     checkout and the shared venv; must be writable by the build
+    #     user (remote_dir belongs to it), so keep it under remote_dir.
+    #   DAF_YANG_DIR - used for --yang-dir when the job's yang_dir
+    #     build parameter is empty.
+    env:
+      DAF_GIT_MIRROR_DIR: /var/cache/jenkins/git
+      DAF_YANG_DIR: /space/yang
 
