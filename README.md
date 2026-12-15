@@ -16,16 +16,18 @@ Every job generated from the template has:
 
 - parameters, in order (`image`, `extra_args`, `topo_file`, `vpp`,
   `debug_console`, `reconnect`, `install_pkgs`, `pause_on_fail`,
-  `tb_name`, `daf_repo_dir`, `daf_branch`, `yang_branch`, `script`,
-  `label`). `image` is mandatory. `debug_console`, `reconnect`,
-  `install_pkgs`, `pause_on_fail` and `tb_name` are Jenkins-only (not
-  configurable in jobs.yaml); the rest can also be given per job in
-  jobs.yaml where that makes sense.
+  `tb_name`, `daf_repo_dir`, `daf_branch`, `yang_branch`, `yang_dir`,
+  `script`, `label`). `image` is mandatory. `debug_console`, `reconnect`,
+  `install_pkgs`, `pause_on_fail`, `tb_name` and `yang_dir` are
+  Jenkins-only (not configurable in jobs.yaml); the rest can also be
+  given per job in jobs.yaml where that makes sense.
 - a pre-SCM build step (Pre SCM BuildStep plugin) that maintains the
   local git mirrors before anything is checked out, authenticating with
   the ssh credential `github-daf-ssh-key` via the SSH Agent plugin:
-  - creates the mirror directory (`git_mirror_dir`, default
-    `/var/cache/git`) if it does not exist,
+  - creates the mirror directory (`$DAF_GIT_MIRROR_DIR`, the node's
+    environment variable - see
+    [Node-scoped settings](#node-scoped-settings)) if it does not exist,
+    and fails with a clear message when the node does not define it,
   - for every repository declared in the `git_repos:` section of
     `job_templates.yaml`:
     `git clone --mirror <url> <mirror dir>/<repo name>.git` if the
@@ -33,16 +35,19 @@ Every job generated from the template has:
     `git --git-dir=<mirror dir>/<repo name>.git remote update --prune`
 - a Jenkins `scm:` section (git) that checks the repository out **from
   that local mirror**:
-  - `url: file://<git_mirror_dir>/arrcus-daf.git` - the `file://` form is
-    required, otherwise git ignores `--depth` for local clones
-    ("warning: --depth is ignored in local clones; use file:// instead")
+  - `url: file://$DAF_GIT_MIRROR_DIR/arrcus-daf.git` - the mirror root
+    comes from the node's `DAF_GIT_MIRROR_DIR` environment variable, so
+    the pre-SCM step and the checkout always use the same directory. The
+    `file://` form is required, otherwise git ignores `--depth` for local
+    clones ("warning: --depth is ignored in local clones; use file://
+    instead")
   - shallow clone, `depth: 1`, no tag fetching
   - branch `${daf_branch}`, checked out into `${daf_repo_dir}` (both are
     build parameters, expanded by the git plugin at build time)
   - `wipe-workspace: false` so the checkout (and its `.env` link to the
     shared venv) survives between builds
 - a virtual env shared by all jobs at
-  `{daf_venv_dir}` = `<git_mirror_dir>/<mirror name>.git/.env` (i.e.
+  `$DAF_GIT_MIRROR_DIR/<mirror name>.git/.env` (i.e.
   `/var/cache/jenkins/git/arrcus-daf.git/.env`), so it survives
   re-checkouts and workspace wipes. When it does not exist, the pre-SCM
   step:
@@ -51,7 +56,7 @@ Every job generated from the template has:
     and updates the same directory),
   - runs `install.sh` there, so the venv is created by the script
     itself, with the interpreter and steps it chooses,
-  - moves the resulting `.env` to `{daf_venv_dir}` and rewrites the
+  - moves the resulting `.env` into the mirror root and rewrites the
     paths recorded inside it (activate scripts, `bin/*` shebangs), so it
     keeps working from the new location,
   - links `<daf-repo-dir>/.env` to it.
@@ -62,7 +67,9 @@ Every job generated from the template has:
   - run the pytest script given via the `script` build parameter
     (default: `<daf-repo-dir>/daf/tests/<job name>/run_tests.py`),
     plus the `extra_args` (if set), `--topo-file <topo_file>` (if set),
-    `--yang-branch <yang_branch>` (if set), `--vpp` (if the vpp
+    `--yang-branch <yang_branch>` (if set), `--yang-dir <yang_dir>` (the
+    parameter, or the node's `DAF_YANG_DIR` when it is empty - see
+    [Node-scoped settings](#node-scoped-settings)), `--vpp` (if the vpp
     checkbox is set), `--debug-console` / `--reconnect` (if those
     checkboxes are set), `--install-pkgs <install_pkgs>` (if set),
     `--tb-name <testbed name>` (from `tb_name`, defaulting to
@@ -83,7 +90,8 @@ Every job generated from the template has:
     pytest failed: the build writes `${WORKSPACE}/.daf-pytest.rc` (so the
     failure does not skip the following steps), then waits up to 3 hours
     for a resume marker next to the mirrors
-    (`<git_mirror_dir>/.pause/<BUILD_TAG>.resume`; `touch` it to resume).
+    (`$DAF_GIT_MIRROR_DIR/.pause/<BUILD_TAG>.resume`; `touch` it to
+    resume).
     The build holds the executor while paused, and aborting it skips the
     cleanup step.
   - destroy the testbed (`daf destroy --tb-name ...`) using the
@@ -143,7 +151,8 @@ single pipeline job named **DAF Pipeline**:
   `topo_file`, `debug_console`, `reconnect`, `install_pkgs`,
   `pause_on_fail`, `tb_name`, `daf_branch`, `yang_branch` and `label`
   (passed only when set / enabled), plus `recipients` for the summary
-  email;
+  email. `yang_dir` is deliberately not passed down: it is resolved per
+  test job from the node it runs on (`DAF_YANG_DIR`);
 - it runs **all** DAF test jobs listed in jobs.yaml in sequence (adding
   a job to jobs.yaml automatically adds it to the pipeline), passing the
   image name down to every job;
@@ -189,8 +198,63 @@ curl -X POST "https://<jenkins>/job/DAF%20Pipeline/buildWithParameters?token=daf
 | `jenkins.conf` | Jenkins server + job-builder configuration (INI file with `[job_builder]` and `[jenkins]` sections). Edit with your server details. |
 | `jenkins.sample.conf` | Fully documented sample of `jenkins.conf`. |
 | `jenkins-job-definitions.generated.yaml` | Generated JJB definitions - do not edit by hand. |
-| `nodes.yaml` | Jenkins executor node definitions, pushed with `./manage_jobs.sh push-nodes`. |
+| `nodes.yaml` | Jenkins executor node definitions (including per-node environment variables), pushed with `./manage_jobs.sh push-nodes`. |
 | `push_nodes.py` | Python script that pushes `nodes.yaml` to the Jenkins server (via the python-jenkins REST API). |
+
+## Node-scoped settings
+
+Executor nodes are described in `nodes.yaml` and pushed with
+`./manage_jobs.sh push-nodes`. Besides the launcher settings, a node can
+export environment variables to every build that runs on it:
+
+```yaml
+nodes:
+  - name: sj-perf-01
+    labels: daf perf
+    remote_dir: /var/cache/jenkins/
+    launcher:
+      type: ssh
+      host: 10.27.107.3
+      credentials_id: daf-perf01-ssh-key
+    env:
+      DAF_GIT_MIRROR_DIR: /var/cache/jenkins/git
+      DAF_YANG_DIR: /space/yang
+```
+
+These become ordinary environment variables of the build (Jenkins'
+`EnvironmentVariablesNodeProperty`). The generated jobs read two of
+them, and any other variable you add can be read the same way:
+
+- `DAF_GIT_MIRROR_DIR` (**required** on every node that runs a DAF job)
+  - directory that holds the git mirrors and the shared virtual env
+  (`<DAF_GIT_MIRROR_DIR>/<mirror name>.git/.env`). The pre-SCM step and
+  the `scm:` checkout url both expand `${DAF_GIT_MIRROR_DIR}`, so the
+  two always agree and each node can keep its mirrors wherever it likes.
+  There is no repo-level fallback: the pre-SCM step stops with a clear
+  message when the node does not define it. It must be writable by the
+  user the build runs as (the node's `remote_dir` is a safe choice).
+- `DAF_YANG_DIR` (optional) - default for the `--yang-dir` pytest
+  argument:
+  - `yang_dir` (build parameter) wins when set;
+  - otherwise the node's `DAF_YANG_DIR` is used;
+  - otherwise no `--yang-dir` argument is passed.
+
+For your own variables, read them in the build step with a
+`${parameter:-${NODE_VAR}}` fallback.
+
+Two rules when adding node variables:
+
+- never name a node variable like a build parameter (`DAF_YANG_DIR`,
+  not `yang_dir`). Jenkins' environment is case-insensitive and the
+  build parameters are applied last, so the parameter wins - even when
+  it is empty, which would hide the node value;
+- `push-nodes` replaces the node configuration, so put the env vars in
+  `nodes.yaml` (node properties added in the Jenkins UI are not
+  preserved). `push-nodes` also re-applies the full XML config after
+  creating a node, so new and existing nodes end up identical.
+
+Requires a Jenkins version where node environment variables exist
+(Jenkins 1.286+, i.e. any supported release).
 
 ## Requirements
 
@@ -229,11 +293,12 @@ Jenkins server plug-ins used by the generated jobs:
   `daf-jenkins-slack-token` secret text credential and the bot user
   configured for the `daf-jenkins` channel)
 
-The executor running the jobs needs a writable mirror directory
-(`git_mirror_dir` in `job_templates.yaml`, currently
-`/var/cache/jenkins/git`; it must be writable by the user the build runs
-as - the node's remoteFS is a safe choice) and `git` available in
-`PATH`, plus a writable `$HOME` for the ssh host key
+The executor running the jobs needs a writable mirror directory,
+configured per node with the `DAF_GIT_MIRROR_DIR` environment variable
+in `nodes.yaml` (pushed with `./manage_jobs.sh push-nodes`; it must be
+writable by the user the build runs as - the node's remoteFS is a safe
+choice, e.g. `/var/cache/jenkins/git`) and `git` available in `PATH`,
+plus a writable `$HOME` for the ssh host key
 (`StrictHostKeyChecking=accept-new`).
 
 ## Setup
@@ -280,6 +345,10 @@ as - the node's remoteFS is a safe choice) and `git` available in
    - `auth_token` - token used to trigger the job remotely
      (`/buildWithParameters?token=<token>`); defaults to the job name
 
+   `yang_dir` is not a job field: the yang directory is a build
+   parameter that falls back to the node's `DAF_YANG_DIR` (see
+   [Node-scoped settings](#node-scoped-settings)).
+
    (If `jobs.yaml` is deleted, `manage_jobs.sh` re-creates it with a
    single sample job.)
 
@@ -294,7 +363,7 @@ Commands:
 | Command | Description |
 |---|---|
 | `push` (default) | Generate the job definitions and create / update them on the Jenkins server. |
-| `push-nodes` | Push the executor node info from `nodes.yaml` to the Jenkins server (create / update the nodes). |
+| `push-nodes` | Push the executor node info from `nodes.yaml` to the Jenkins server (create / update the nodes, including their environment variables). |
 | `test` (`validate`) | Validate the generated definitions without contacting Jenkins. |
 | `delete` (`remove`) | Delete the jobs listed in the generated definitions from the Jenkins server. |
 | `generate` | Only (re-)generate `jenkins-job-definitions.generated.yaml`. |

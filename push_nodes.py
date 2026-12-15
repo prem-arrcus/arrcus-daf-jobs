@@ -14,6 +14,7 @@ jenkins-job-builder in the repo's .env virtual env).
 import argparse
 import configparser
 import json
+import re
 import sys
 import xml.etree.ElementTree as ET
 from typing import NoReturn
@@ -29,11 +30,12 @@ except ImportError as err:
     sys.exit(1)
 VPP_TRUE = ("true", "1", "yes", "on")
 SSH_PORT_DEFAULT = 22
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 REQUIRED_NODE_FIELDS = ("name", "launcher")
 UT_KNOWN_NODE_FIELDS = (
     "name", "description", "num_executors", "labels", "exclusive",
-    "remote_dir", "launcher")
+    "remote_dir", "launcher", "env")
 REQUIRED_LAUNCHER_FIELDS = {"ssh": ("host", "credentials_id"), "jnlp": ()}
 UT_KNOWN_LAUNCHER_FIELDS = (
     "type", "host", "port", "credentials_id", "jvm_options")
@@ -94,7 +96,51 @@ def validate_node(node, count, path):
     if unknown:
         die(f"{path}: node #{count}: launcher has unknown field(s): "
             f"{', '.join(sorted(unknown))}")
+    env = node.get("env") or {}
+    if not isinstance(env, dict):
+        die(f"{path}: node #{count}: 'env' must be a mapping of "
+            f"NAME: value pairs")
+    for key, value in env.items():
+        if not ENV_NAME_RE.match(str(key)):
+            die(f"{path}: node #{count}: invalid env variable name "
+                f"'{key}' (expected [A-Za-z_][A-Za-z0-9_]*)")
+        if isinstance(value, (dict, list)):
+            die(f"{path}: node #{count}: env variable '{key}' must be a "
+                f"scalar value")
     return ltype
+
+
+def env_value(value):
+    return "" if value is None else str(value)
+
+
+def add_node_properties(slave, node):
+    """Add the <nodeProperties> element, including the node env vars.
+
+    Jenkins stores a node's environment in an
+    EnvironmentVariablesNodeProperty whose EnvVars map is serialized by
+    XStream in its "custom" (Java serialization) form: a tree-map with
+    the comparator and then a flat <int>count</int> followed by
+    key/value <string> pairs. This is the same layout the Jenkins UI
+    writes, so POSTing it to config.xml is read back losslessly.
+    """
+    node_properties = ET.SubElement(slave, "nodeProperties")
+    env = node.get("env") or {}
+    if not env:
+        return
+    prop = ET.SubElement(
+        node_properties, "hudson.slaves.EnvironmentVariablesNodeProperty")
+    env_vars = ET.SubElement(prop, "envVars", {"serialization": "custom"})
+    ET.SubElement(env_vars, "unserializable-parents")
+    tree_map = ET.SubElement(env_vars, "tree-map")
+    default = ET.SubElement(tree_map, "default")
+    ET.SubElement(
+        default, "comparator",
+        {"class": "java.lang.String$CaseInsensitiveComparator"})
+    ET.SubElement(tree_map, "int").text = str(len(env))
+    for key in sorted(env, key=str):
+        ET.SubElement(tree_map, "string").text = str(key)
+        ET.SubElement(tree_map, "string").text = env_value(env[key])
 
 
 def build_config_xml(node, ltype):
@@ -135,7 +181,7 @@ def build_config_xml(node, ltype):
         if jvm_options:
             ET.SubElement(launcher_el, "jvmOptions").text = jvm_options
     ET.SubElement(slave, "labelString").text = labels
-    ET.SubElement(slave, "nodeProperties")
+    add_node_properties(slave, node)
 
     ET.indent(slave)
     return '<?xml version="1.0" encoding="UTF-8"?>\n' \
@@ -195,19 +241,29 @@ def push_node(client, node, ltype):
             requests.Request("POST",
                              client._build_url(jenkins.CREATE_NODE, {}),
                              data=form_data))
+        if response.status_code != 200:
+            die(f"creating node '{name}' failed: "
+                f"HTTP {response.status_code}: {response.text}")
     else:
         info(f"updating node '{name}'")
-        xml = build_config_xml(node, ltype)
-        response = client.jenkins_request(
-            requests.Request("POST",
-                             client._build_url(jenkins.CONFIG_NODE,
-                                               {"name": name}),
-                             data=xml.encode("utf-8"),
-                             headers={"Content-Type": "application/xml"}))
 
+    # Always apply the full configuration afterwards: it is the only
+    # path that carries the node environment variables (the create form
+    # does not), so new and existing nodes end up identical.
+    xml = build_config_xml(node, ltype)
+    response = client.jenkins_request(
+        requests.Request("POST",
+                         client._build_url(jenkins.CONFIG_NODE,
+                                           {"name": name}),
+                         data=xml.encode("utf-8"),
+                         headers={"Content-Type": "application/xml"}))
     if response.status_code != 200:
-        die(f"pushing node '{name}' failed: "
+        die(f"configuring node '{name}' failed: "
             f"HTTP {response.status_code}: {response.text}")
+
+    env = node.get("env") or {}
+    if env:
+        info(f"  env: {', '.join(sorted(str(k) for k in env))}")
 
 
 def push_nodes(client, nodes, nodes_path):

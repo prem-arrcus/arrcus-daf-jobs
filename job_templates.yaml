@@ -34,29 +34,35 @@
 # (${parameter-word} expansion), NOT as the Jenkins parameter named
 # daf-branch. Underscore names keep the shell references unambiguous.
 
-# Directory on the executor nodes that holds the bare repository
-# mirrors. The generator substitutes it for {git_mirror_dir} in the job
-# template (both the pre-SCM mirror step and the scm: checkout url), so
-# the two always agree.
+# The directory on the executor node that holds the bare repository
+# mirrors is NOT configured here: it comes from the node's
+# DAF_GIT_MIRROR_DIR environment variable (nodes.yaml, pushed with
+# ./manage_jobs.sh push-nodes). The pre-SCM mirror step and the scm:
+# checkout url both expand ${DAF_GIT_MIRROR_DIR} at build time, so they
+# always agree and every node can keep its mirrors wherever it likes.
+#
+# Every node that runs these jobs MUST define it; the pre-SCM step (and
+# every later step that needs the shared virtual env) fails with a clear
+# message when it is missing.
 #
 # It MUST be writable by the user the build runs as (the ssh user of the
 # agent node, not root): the pre-SCM step creates the mirrors there and
-# the checkout reads them back. /var/cache/jenkins is the node's remoteFS
-# (JENKINS_HOME workspace root), so it is already owned by that user.
-git_mirror_dir: /var/cache/jenkins/git
+# the checkout reads them back. The node's remoteFS is a safe choice
+# (it is already owned by that user), e.g. /var/cache/jenkins/git.
 
 # Upstream git repositories mirrored by the jobs.
 #
-# Every job's pre-SCM build step creates {git_mirror_dir} if needed and
-# then, for each repository listed here, either clones it as a bare
-# mirror (git clone --mirror <url> <mirror dir>/<name>.git) or updates
-# the existing mirror (git --git-dir=<mirror dir>/<name>.git remote
-# update --prune). The job's scm: section then checks the FIRST
-# repository listed here out of its mirror.
+# Every job's pre-SCM build step creates the mirror directory
+# ($DAF_GIT_MIRROR_DIR) if needed and then, for each repository listed
+# here, either clones it as a bare mirror (git clone --mirror <url>
+# <mirror dir>/<name>.git) or updates the existing mirror
+# (git --git-dir=<mirror dir>/<name>.git remote update --prune). The
+# job's scm: section then checks the FIRST repository listed here out of
+# its mirror.
 #
 # Fields:
 #   url            - (required) upstream repository url
-#   name           - mirror directory name under {git_mirror_dir}
+#   name           - mirror directory name under $DAF_GIT_MIRROR_DIR
 #                    (default: url basename without .git); the first
 #                    repository's name is used in the scm: url, so it
 #                    must match the checkout repository
@@ -210,16 +216,16 @@ daf_test_job:
   # - the url MUST use the file:// form: with a plain local path git
   #   silently ignores --depth and the clone is not shallow
   #   ("warning: --depth is ignored in local clones; use file:// instead")
-  # - ${daf_branch} and ${daf_repo_dir} are build parameters; the git
-  #   plugin expands them (the branch specifier and the "check out to a
-  #   sub-directory" extension both support variable expansion)
+  # - ${daf_branch}, ${daf_repo_dir} and ${DAF_GIT_MIRROR_DIR} are
+  #   expanded by the git plugin at checkout time: the first two are
+  #   build parameters, the last one is the node's environment variable
+  #   (so the mirror root can differ per node)
   # - wipe-workspace must stay false: the checkout directory also holds
-  #   the .env symlink to the shared virtual env ({daf_venv_dir}), and
-  #   the pre-SCM step clones the branch into this directory before
-  #   install.sh runs there
+  #   the .env symlink to the shared virtual env, and the pre-SCM step
+  #   clones the branch into this directory before install.sh runs there
   scm:
     - git:
-        url: "file://{git_mirror_dir}/{daf_mirror_name}.git"
+        url: "file://${DAF_GIT_MIRROR_DIR}/{daf_mirror_name}.git"
         branches:
           - "${daf_branch}"
         basedir: "${daf_repo_dir}"
@@ -255,9 +261,9 @@ daf_test_job:
         users:
           - github-daf-ssh-key
 
-    # Pre-SCM build step: create {git_mirror_dir} (if needed) and create
-    # or update a bare mirror of every repository in the git_repos:
-    # section above:
+    # Pre-SCM build step: create $DAF_GIT_MIRROR_DIR (if needed) and
+    # create or update a bare mirror of every repository in the
+    # git_repos: section above:
     #   - mirror missing -> git clone --mirror <repo url> <mirror dir>/<repo name>.git
     #   - mirror exists  -> git --git-dir=<mirror dir>/<repo name>.git remote update --prune
     # The checkout itself is done afterwards by the scm: section above,
@@ -270,8 +276,16 @@ daf_test_job:
         buildsteps:
           - shell: |
               set -ex
-              GIT_CACHE={git_mirror_dir}
-              mkdir -p "${GIT_CACHE}"
+              # The mirror root is a node property (nodes.yaml), not a
+              # job property: fail early and clearly when the node does
+              # not define it, instead of letting the scm: url expand to
+              # a bogus path.
+              MIRROR_DIR="${DAF_GIT_MIRROR_DIR}"
+              if [ -z "${MIRROR_DIR}" ]; then
+                echo "DAF_GIT_MIRROR_DIR is not set on node '${NODE_NAME:-built-in}': add it to nodes.yaml and run ./manage_jobs.sh push-nodes" >&2
+                exit 1
+              fi
+              mkdir -p "${MIRROR_DIR}"
 
               # Authenticate against GitHub through the ssh-agent started
               # by the ssh-agent-credentials wrapper above (SSH_AUTH_SOCK
@@ -287,7 +301,7 @@ daf_test_job:
               for entry in ${REPOS}; do
                 name="${entry%%=*}"
                 url="${entry#*=}"
-                mirror="${GIT_CACHE}/${name}.git"
+                mirror="${MIRROR_DIR}/${name}.git"
                 if [ ! -d "${mirror}" ]; then
                   git clone --mirror "${url}" "${mirror}"
                 else
@@ -297,12 +311,12 @@ daf_test_job:
 
               # The virtual env is created by install.sh from the checked
               # out sources and then moved next to the mirror
-              # ({daf_venv_dir}), so it is shared by all jobs and
-              # survives workspace wipes. install.sh needs a checkout
-              # (it reuses an existing one), so check the requested
-              # branch out of the mirror first; the scm: checkout runs
-              # afterwards and updates the same directory.
-              VENV="{daf_venv_dir}"
+              # (${MIRROR_DIR}/<mirror name>.git/.env), so it is shared
+              # by all jobs and survives workspace wipes. install.sh
+              # needs a checkout (it reuses an existing one), so check
+              # the requested branch out of the mirror first; the scm:
+              # checkout runs afterwards and updates the same directory.
+              VENV="${MIRROR_DIR}/{daf_mirror_name}.git/.env"
               REPO="$WORKSPACE/${daf_repo_dir}"
               if [ ! -d "${VENV}" ]; then
                 case "${daf_repo_dir}" in
@@ -313,7 +327,7 @@ daf_test_job:
                 esac
                 rm -rf "${REPO}"
                 git clone --depth 1 --branch "${daf_branch}" \
-                  "file://{git_mirror_dir}/{daf_mirror_name}.git" "${REPO}"
+                  "file://${MIRROR_DIR}/{daf_mirror_name}.git" "${REPO}"
                 cd "${REPO}"
                 bash ./install.sh
                 mv .env "${VENV}"
@@ -330,17 +344,24 @@ daf_test_job:
               ln -sfn ~/yang "${REPO}/yang"
 
   builders:
-    # The virtual env lives next to the mirror ({daf_venv_dir}) and is
-    # created by install.sh in the pre-SCM step; the checkout only gets
-    # a .env symlink to it, so every job uses the same environment while
-    # the sources come from this checkout.
+    # The virtual env lives next to the mirror
+    # ($DAF_GIT_MIRROR_DIR/<mirror name>.git/.env) and is created by
+    # install.sh in the pre-SCM step; the checkout only gets a .env
+    # symlink to it, so every job uses the same environment while the
+    # sources come from this checkout.
     - shell: |
         set -ex
         cd "$WORKSPACE/${daf_repo_dir}"
+        MIRROR_DIR="${DAF_GIT_MIRROR_DIR}"
+        if [ -z "${MIRROR_DIR}" ]; then
+          echo "DAF_GIT_MIRROR_DIR is not set on node '${NODE_NAME:-built-in}'; define it in nodes.yaml" >&2
+          exit 1
+        fi
+        VENV="${MIRROR_DIR}/{daf_mirror_name}.git/.env"
         if [ -e .env ] && [ ! -L .env ]; then
           rm -rf .env
         fi
-        ln -sfn "{daf_venv_dir}" .env
+        ln -sfn "${VENV}" .env
         echo; echo
 
     # Prepare the build env. 
@@ -350,8 +371,14 @@ daf_test_job:
     - shell: |
         #!/bin/bash
         echo -e "\nLaunching Testbed and Running Tests"
-        source "{daf_venv_dir}/bin/activate" || { echo "Failed to activate the virtual env"; exit; }
-        echo "Activated venv {daf_venv_dir}"
+        MIRROR_DIR="${DAF_GIT_MIRROR_DIR}"
+        if [ -z "${MIRROR_DIR}" ]; then
+          echo "DAF_GIT_MIRROR_DIR is not set on node '${NODE_NAME:-built-in}'; define it in nodes.yaml" >&2
+          exit 1
+        fi
+        VENV="${MIRROR_DIR}/{daf_mirror_name}.git/.env"
+        source "${VENV}/bin/activate" || { echo "Failed to activate the virtual env"; exit; }
+        echo "Activated venv ${VENV}"
 
         if [ -z "${tb_name}" ]; then
           tb_name="TB${BUILD_NUMBER}"
@@ -411,8 +438,14 @@ daf_test_job:
     - shell: |
         #!/bin/bash
         echo -e "\nLaunching Testbed and Running Tests"
-        source "{daf_venv_dir}/bin/activate" || { echo "Failed to activate the virtual env"; exit; }
-        echo "Activated venv {daf_venv_dir}"
+        MIRROR_DIR="${DAF_GIT_MIRROR_DIR}"
+        if [ -z "${MIRROR_DIR}" ]; then
+          echo "DAF_GIT_MIRROR_DIR is not set on node '${NODE_NAME:-built-in}'; define it in nodes.yaml" >&2
+          exit 1
+        fi
+        VENV="${MIRROR_DIR}/{daf_mirror_name}.git/.env"
+        source "${VENV}/bin/activate" || { echo "Failed to activate the virtual env"; exit; }
+        echo "Activated venv ${VENV}"
 
         #set -ex
         cd "$WORKSPACE/${daf_repo_dir}"
@@ -457,8 +490,14 @@ daf_test_job:
     # is set, so the testbed can be inspected before it is destroyed.
     - shell: |
         #!/bin/bash
-        source "{daf_venv_dir}/bin/activate" || { echo "Failed to activate the virtual env"; exit; }
-        echo "Activated venv {daf_venv_dir}"
+        MIRROR_DIR="${DAF_GIT_MIRROR_DIR}"
+        if [ -z "${MIRROR_DIR}" ]; then
+          echo "DAF_GIT_MIRROR_DIR is not set on node '${NODE_NAME:-built-in}'; define it in nodes.yaml" >&2
+          exit 1
+        fi
+        VENV="${MIRROR_DIR}/{daf_mirror_name}.git/.env"
+        source "${VENV}/bin/activate" || { echo "Failed to activate the virtual env"; exit; }
+        echo "Activated venv ${VENV}"
 
         if [ "${pause_on_fail}" != "true" ]; then
           exit 0
@@ -472,7 +511,7 @@ daf_test_job:
         # The resume marker lives outside the workspace (next to the
         # git mirrors) so it is easy to find and survives workspace
         # cleanup; BUILD_TAG makes it unique per job and build.
-        PAUSE_DIR="{git_mirror_dir}/.pause"
+        PAUSE_DIR="${MIRROR_DIR}/.pause"
         RESUME_FILE="${PAUSE_DIR}/${BUILD_TAG}.resume"
         TIMEOUT=$((3 * 60 * 60))
         mkdir -p "${PAUSE_DIR}"
@@ -499,8 +538,14 @@ daf_test_job:
     # Cleanup
     - shell: |
         #!/bin/bash
-        source "{daf_venv_dir}/bin/activate" || { echo "Failed to activate the virtual env"; exit; }
-        echo "Activated venv {daf_venv_dir}"
+        MIRROR_DIR="${DAF_GIT_MIRROR_DIR}"
+        if [ -z "${MIRROR_DIR}" ]; then
+          echo "DAF_GIT_MIRROR_DIR is not set on node '${NODE_NAME:-built-in}'; define it in nodes.yaml" >&2
+          exit 1
+        fi
+        VENV="${MIRROR_DIR}/{daf_mirror_name}.git/.env"
+        source "${VENV}/bin/activate" || { echo "Failed to activate the virtual env"; exit; }
+        echo "Activated venv ${VENV}"
 
         # DAF_TB_NAME / DAF_IMAGE come from the EnvInject step that
         # follows the prepare (image/version) builder.
