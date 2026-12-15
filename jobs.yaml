@@ -34,3 +34,7 @@ jobs:
   - name: multicast
     daf_branch: main
     report_email: prem@arrcus.com
+
+  - name: bmp_scale
+    daf_branch: main
+    report_email: prem@arrcus.com
