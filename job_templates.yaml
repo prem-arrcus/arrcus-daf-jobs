@@ -186,16 +186,6 @@ daf_test_job:
           empty, no --yang-branch argument is added and pytest/daf uses
           its own default.
     - string:
-        name: yang_dir
-        default: ""
-        description: >
-          Directory containing the yang models, passed to pytest as
-          --yang-dir. When left empty, the value of the DAF_YANG_DIR
-          environment variable of the node running the build is used
-          instead (nodes can define their own default, see nodes.yaml);
-          when neither is set, no --yang-dir argument is added. Not
-          configurable via jobs.yaml.
-    - string:
         name: script
         default: "{script}"
         description: >
@@ -473,20 +463,6 @@ daf_test_job:
         if [ -n "${yang_branch}" ]; then
           PYTEST_ARGS="${PYTEST_ARGS} --yang-branch ${yang_branch}"
         fi
-
-        # Yang models directory: the yang_dir parameter wins, then the
-        # node's own DAF_YANG_DIR (set per node in nodes.yaml), so a node
-        # can provide a default without repeating it in every job. Skip
-        # it when extra_args already carries an explicit --yang-dir.
-        YANG_DIR="${yang_dir:-${DAF_YANG_DIR:-}}"
-        case " ${extra_args} " in
-          *" --yang-dir "*) ;;
-          *)
-            if [ -n "${YANG_DIR}" ]; then
-              PYTEST_ARGS="${PYTEST_ARGS} --yang-dir ${YANG_DIR}"
-            fi
-            ;;
-        esac
         if [ "${vpp}" = "true" ]; then
           PYTEST_ARGS="${PYTEST_ARGS} --vpp"
         fi
